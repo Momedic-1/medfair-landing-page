@@ -51,6 +51,63 @@ import { toast } from "react-toastify";
 const JOIN_MAX_ATTEMPTS = 8;
 const JOIN_RETRY_MS = 1200;
 
+/** Doctor-only mic gate — Francisca (one-way audio reports). */
+const MIC_GATE_DOCTOR_EMAIL = "franciscautah@gmail.com";
+
+function resolveUserEmail(userData) {
+  let storedEmail = "";
+  try {
+    const raw = localStorage.getItem("email");
+    if (raw) {
+      storedEmail =
+        raw.trim().startsWith('"') || raw.trim().startsWith("{")
+          ? JSON.parse(raw)
+          : raw;
+    }
+  } catch {
+    storedEmail = localStorage.getItem("email") || "";
+  }
+  return String(
+    userData?.emailAddress || userData?.email || storedEmail || "",
+  )
+    .trim()
+    .toLowerCase();
+}
+
+function requiresDoctorMicGate(userData, isDoctor) {
+  return Boolean(isDoctor && resolveUserEmail(userData) === MIC_GATE_DOCTOR_EMAIL);
+}
+
+async function probeMicrophoneAccess() {
+  if (!navigator?.mediaDevices?.getUserMedia) {
+    throw new Error(
+      "This browser cannot access the microphone. Open Chrome or Edge and try again.",
+    );
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: true,
+    video: false,
+  });
+  try {
+    const audioTracks = stream.getAudioTracks();
+    if (!audioTracks.length) {
+      throw new Error(
+        "No microphone was found. Plug in a headset or enable the laptop mic, then try again.",
+      );
+    }
+    const live = audioTracks.some(
+      (track) => track.readyState === "live" && track.enabled && !track.muted,
+    );
+    if (!live) {
+      throw new Error(
+        "Microphone is not active. Unmute it in Windows / your headset, then try again.",
+      );
+    }
+  } finally {
+    stream.getTracks().forEach((track) => track.stop());
+  }
+}
+
 function isRoomConnected(connectionStatus) {
   const status = String(connectionStatus || "").toLowerCase();
   return (
@@ -297,6 +354,7 @@ function VideoCallRoom({ roomUrl, userData, call, callFromRedux }) {
   const navigate = useNavigate();
   const dispatch = useDispatch();
   const isDoctor = resolveVideoCallRole(userData) === "DOCTOR";
+  const needsMicGate = requiresDoctorMicGate(userData, isDoctor);
 
   const [isAudioOn, setIsAudioOn] = useState(true);
   const [isVideoOn, setIsVideoOn] = useState(true);
@@ -307,10 +365,13 @@ function VideoCallRoom({ roomUrl, userData, call, callFromRedux }) {
   const [showEndConfirm, setShowEndConfirm] = useState(false);
   const [pendingRedirect, setPendingRedirect] = useState(null);
   const [joinError, setJoinError] = useState(null);
-  const [isJoiningRoom, setIsJoiningRoom] = useState(true);
+  const [isJoiningRoom, setIsJoiningRoom] = useState(() => !needsMicGate);
   const [joinAttempt, setJoinAttempt] = useState(0);
   const [isEnding, setIsEnding] = useState(false);
   const [consultationEndedNotice, setConsultationEndedNotice] = useState(null);
+  const [micGatePassed, setMicGatePassed] = useState(() => !needsMicGate);
+  const [micGateChecking, setMicGateChecking] = useState(false);
+  const [micGateError, setMicGateError] = useState(null);
 
   const displayInfo = useVideoCallHeader(userData, call);
   const consultationPatientId =
@@ -536,6 +597,11 @@ function VideoCallRoom({ roomUrl, userData, call, callFromRedux }) {
   }, [callId, slotId, isDoctor]);
 
   useEffect(() => {
+    if (!micGatePassed) {
+      setIsJoiningRoom(false);
+      return undefined;
+    }
+
     intentionalLeaveRef.current = false;
     setJoinError(null);
     setIsJoiningRoom(true);
@@ -606,7 +672,28 @@ function VideoCallRoom({ roomUrl, userData, call, callFromRedux }) {
         leaveRoomRef.current?.();
       }
     };
-  }, [roomUrl]);
+  }, [roomUrl, micGatePassed]);
+
+  const handleEnableMicrophoneGate = async () => {
+    setMicGateChecking(true);
+    setMicGateError(null);
+    try {
+      await probeMicrophoneAccess();
+      setMicGatePassed(true);
+    } catch (error) {
+      const denied =
+        error?.name === "NotAllowedError" ||
+        error?.name === "PermissionDeniedError";
+      setMicGateError(
+        denied
+          ? "Microphone is blocked. In Chrome: click the lock icon next to the address bar → Site settings → Microphone → Allow, then tap Enable microphone again."
+          : error?.message ||
+              "Could not access the microphone. Check permissions and try again.",
+      );
+    } finally {
+      setMicGateChecking(false);
+    }
+  };
 
   useEffect(() => {
     if (isRoomConnected(connectionStatus) || remoteParticipants.length > 0) {
@@ -713,6 +800,48 @@ function VideoCallRoom({ roomUrl, userData, call, callFromRedux }) {
           </p>
         )}
       </div>
+
+      {needsMicGate && !micGatePassed && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl">
+            <h2 className="text-xl font-bold text-[#020e7c]">
+              Enable your microphone
+            </h2>
+            <p className="mt-3 text-sm leading-relaxed text-gray-700">
+              Patients have reported they cannot hear you on Instant calls. You
+              must allow microphone access before joining so they can hear you.
+            </p>
+            <p className="mt-2 text-sm text-gray-600">
+              When the browser asks, choose <strong>Allow</strong>. Speak once
+              after enabling to confirm the mic works.
+            </p>
+            {micGateError && (
+              <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                {micGateError}
+              </p>
+            )}
+            <div className="mt-6 flex flex-col gap-2">
+              <button
+                type="button"
+                className="rounded-lg bg-[#020e7c] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#0416a8] disabled:opacity-60"
+                onClick={handleEnableMicrophoneGate}
+                disabled={micGateChecking}
+              >
+                {micGateChecking
+                  ? "Checking microphone…"
+                  : "Enable microphone & continue"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {needsMicGate && micGatePassed && !isAudioOn && roomConnected && (
+        <div className="bg-red-600 px-3 py-2.5 text-center text-sm font-semibold text-white">
+          Patients cannot hear you — your microphone is muted. Tap the mic
+          button to unmute.
+        </div>
+      )}
 
       {(joinError || isJoiningRoom) && (
         <div
